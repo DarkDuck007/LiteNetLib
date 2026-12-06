@@ -9,6 +9,8 @@ namespace LiteNetLib
             private NetPacket _packet;
             private long _timeStamp;
             private bool _isSent;
+            private int _retries;
+            private CcSendState _ccState;
 
             public override string ToString()
             {
@@ -19,6 +21,7 @@ namespace LiteNetLib
             {
                 _packet = packet;
                 _isSent = false;
+                _retries = 0;
             }
 
             //Returns true if there is a pending packet inside
@@ -27,24 +30,47 @@ namespace LiteNetLib
                 if (_packet == null)
                     return false;
 
+                var cc = peer.Congestion;
+                bool fast = false;
                 if (_isSent) //check send time
                 {
-                    double resendDelay = peer.ResendDelay * TimeSpan.TicksPerMillisecond;
                     double packetHoldTime = currentTime - _timeStamp;
-                    if (packetHoldTime < resendDelay)
-                        return true;
-                    NetDebug.Write($"[RC]Resend: {packetHoldTime} > {resendDelay}");
+                    if (cc == null)
+                    {
+                        double resendDelay = peer.ResendDelay * TimeSpan.TicksPerMillisecond;
+                        if (packetHoldTime < resendDelay)
+                            return true;
+                    }
+                    else
+                    {
+                        double resendDelay = cc.ResendDelay(_retries) * TimeSpan.TicksPerMillisecond;
+                        if (packetHoldTime < resendDelay)
+                        {
+                            // RACK: a packet sent after this one (plus reordering slack) was already acknowledged.
+                            if (!peer.NetManager.CcRack || _timeStamp + cc.ReorderWindowTicks >= cc.RackSendTicks)
+                                return true;
+                            fast = true;
+                        }
+                    }
+                    if (cc != null && !cc.CanResend(currentTime))
+                        return true; // paced: try again next update
+                    NetDebug.Write($"[RC]Resend: {packetHoldTime}");
+                    _retries++;
+                    cc?.OnResend(currentTime, fast);
                 }
+                if (cc != null)
+                    _ccState = cc.GetSendState(currentTime);
                 _timeStamp = currentTime;
                 _isSent = true;
                 peer.SendUserData(_packet);
                 return true;
             }
 
-            public bool Clear(NetPeer peer)
+            public bool Clear(NetPeer peer, long currentTime)
             {
                 if (_packet != null)
                 {
+                    peer.Congestion?.OnAcked(_timeStamp, _retries, _ccState, currentTime);
                     peer.RecycleAndDeliver(_packet);
                     _packet = null;
                     return true;
@@ -123,6 +149,7 @@ namespace LiteNetLib
             }
 
             byte[] acksData = packet.RawData;
+            long ackTime = DateTime.UtcNow.Ticks;
             lock (_pendingPackets)
             {
                 for (int pendingSeq = _localWindowStart;
@@ -159,7 +186,7 @@ namespace LiteNetLib
                     }
 
                     //clear packet
-                    if (_pendingPackets[pendingIdx].Clear(Peer))
+                    if (_pendingPackets[pendingIdx].Clear(Peer, ackTime))
                         NetDebug.Write($"[PA]Removing reliableInOrder ack: {pendingSeq} - true");
                 }
             }
@@ -180,6 +207,37 @@ namespace LiteNetLib
 
             lock (_pendingPackets)
             {
+                var cc = Peer.Congestion;
+                if (cc != null)
+                {
+                    // Congestion-controlled order: retransmissions first (they share the pacing budget and must not
+                    // be starved by new data), then admit new packets while the window and pacer allow.
+                    for (int pendingSeq = _localWindowStart; pendingSeq != _localSeqence; pendingSeq = (pendingSeq + 1) % NetConstants.MaxSequence)
+                    {
+                        if (_pendingPackets[pendingSeq % _windowSize].TrySend(currentTime, Peer))
+                            hasPendingPackets = true;
+                    }
+                    lock (OutgoingQueue)
+                    {
+                        while (OutgoingQueue.Count > 0)
+                        {
+                            int rel = NetUtils.RelativeSequenceNumber(_localSeqence, _localWindowStart);
+                            if (rel >= _windowSize || !cc.CanSendNew(currentTime))
+                                break;
+                            var netPacket = OutgoingQueue.Dequeue();
+                            netPacket.Sequence = (ushort) _localSeqence;
+                            netPacket.ChannelId = _id;
+                            int idx = _localSeqence % _windowSize;
+                            _pendingPackets[idx].Init(netPacket);
+                            cc.OnNewPacketSent();
+                            _localSeqence = (_localSeqence + 1) % NetConstants.MaxSequence;
+                            _pendingPackets[idx].TrySend(currentTime, Peer);
+                            hasPendingPackets = true;
+                        }
+                    }
+                    return hasPendingPackets || _mustSendAcks || OutgoingQueue.Count > 0;
+                }
+
                 //get packets from queue
                 lock (OutgoingQueue)
                 {

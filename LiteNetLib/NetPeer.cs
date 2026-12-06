@@ -190,6 +190,15 @@ namespace LiteNetLib
         public int TimeSinceLastPacket => _timeSinceLastPacket;
 
         internal double ResendDelay => _resendDelay;
+        internal readonly CongestionController Congestion;
+        public double CongestionWindow => Congestion?.Cwnd ?? 0;
+        public double SmoothedAckRtt => Congestion?.SmoothedRtt ?? 0;
+        public long CongestionRetransmits => Congestion?.Retransmits ?? 0;
+        public long CongestionFastRetransmits => Congestion?.FastRetransmits ?? 0;
+        public int CongestionInFlight => Congestion?.InFlight ?? 0;
+        public double CongestionBandwidthMbit => (Congestion?.BottleneckBandwidth ?? 0) * 1000 * _mtu * 8 / 1e6;
+        public double CongestionMinRtt => Congestion?.MinRtt ?? 0;
+        public string CongestionState => Congestion?.State ?? "off";
 
         /// <summary>
         /// Application defined object containing data about the connection
@@ -220,6 +229,8 @@ namespace LiteNetLib
 
             _channels = new BaseChannel[netManager.ChannelsCount * NetConstants.ChannelTypeCount];
             _channelSendQueue = new ConcurrentQueue<BaseChannel>();
+            if (netManager.SenderCongestionControl)
+                Congestion = new CongestionController(netManager, this);
         }
 
         internal void InitiateEndPointChange()
@@ -1265,6 +1276,7 @@ namespace LiteNetLib
         internal void Update(int deltaTime)
         {
             Interlocked.Add(ref _timeSinceLastPacket, deltaTime);
+            Congestion?.OnTick(deltaTime);
             switch (_connectionState)
             {
                 case ConnectionState.Connected:

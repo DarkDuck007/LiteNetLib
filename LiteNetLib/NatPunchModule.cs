@@ -56,23 +56,62 @@ namespace LiteNetLib
             public string Token;
         }
 
-        class NatIntroduceRequestPacket
+        // Preserve the legacy NetSerializer field order and token limit for each packet.
+        class NatIntroduceRequestPacket : INetSerializable
         {
             public IPEndPoint Internal { get; set; }
             public string Token { get; set; }
+
+            public void Serialize(NetDataWriter writer)
+            {
+                writer.Put(Internal);
+                writer.Put(Token, MaxTokenLength);
+            }
+
+            public void Deserialize(NetDataReader reader)
+            {
+                Internal = reader.GetNetEndPoint();
+                Token = reader.GetString(MaxTokenLength);
+            }
         }
 
-        class NatIntroduceResponsePacket
+        class NatIntroduceResponsePacket : INetSerializable
         {
             public IPEndPoint Internal { get; set; }
             public IPEndPoint External { get; set; }
             public string Token { get; set; }
+
+            public void Serialize(NetDataWriter writer)
+            {
+                writer.Put(Internal);
+                writer.Put(External);
+                writer.Put(Token, MaxTokenLength);
+            }
+
+            public void Deserialize(NetDataReader reader)
+            {
+                Internal = reader.GetNetEndPoint();
+                External = reader.GetNetEndPoint();
+                Token = reader.GetString(MaxTokenLength);
+            }
         }
 
-        class NatPunchPacket
+        class NatPunchPacket : INetSerializable
         {
             public string Token { get; set; }
             public bool IsExternal { get; set; }
+
+            public void Serialize(NetDataWriter writer)
+            {
+                writer.Put(Token, MaxTokenLength);
+                writer.Put(IsExternal);
+            }
+
+            public void Deserialize(NetDataReader reader)
+            {
+                Token = reader.GetString(MaxTokenLength);
+                IsExternal = reader.GetBool();
+            }
         }
 
         private readonly NetManager _socket;
@@ -80,7 +119,7 @@ namespace LiteNetLib
         private readonly ConcurrentQueue<SuccessEventData> _successEvents = new ConcurrentQueue<SuccessEventData>();
         private readonly NetDataReader _cacheReader = new NetDataReader();
         private readonly NetDataWriter _cacheWriter = new NetDataWriter();
-        private readonly NetPacketProcessor _netPacketProcessor = new NetPacketProcessor(MaxTokenLength);
+        private readonly NetPacketProcessor _netPacketProcessor = new NetPacketProcessor();
         private INatPunchListener _natPunchListener;
         public const int MaxTokenLength = 256;
 
@@ -92,9 +131,9 @@ namespace LiteNetLib
         internal NatPunchModule(NetManager socket)
         {
             _socket = socket;
-            _netPacketProcessor.SubscribeReusable<NatIntroduceResponsePacket>(OnNatIntroductionResponse);
-            _netPacketProcessor.SubscribeReusable<NatIntroduceRequestPacket, IPEndPoint>(OnNatIntroductionRequest);
-            _netPacketProcessor.SubscribeReusable<NatPunchPacket, IPEndPoint>(OnNatPunch);
+            _netPacketProcessor.SubscribeNetSerializable<NatIntroduceResponsePacket>(OnNatIntroductionResponse);
+            _netPacketProcessor.SubscribeNetSerializable<NatIntroduceRequestPacket, IPEndPoint>(OnNatIntroductionRequest);
+            _netPacketProcessor.SubscribeNetSerializable<NatPunchPacket, IPEndPoint>(OnNatPunch);
         }
 
         internal void ProcessMessage(IPEndPoint senderEndPoint, NetPacket packet)
@@ -111,11 +150,11 @@ namespace LiteNetLib
             _natPunchListener = listener;
         }
 
-        private void Send<T>(T packet, IPEndPoint target) where T : class, new()
+        private void Send<T>(T packet, IPEndPoint target) where T : INetSerializable
         {
             _cacheWriter.Reset();
             _cacheWriter.Put((byte)PacketProperty.NatMessage);
-            _netPacketProcessor.Write(_cacheWriter, packet);
+            _netPacketProcessor.WriteNetSerializable(_cacheWriter, ref packet);
             _socket.SendRaw(_cacheWriter.Data, 0, _cacheWriter.Length, target);
         }
 

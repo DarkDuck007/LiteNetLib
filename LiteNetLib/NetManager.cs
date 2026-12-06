@@ -272,6 +272,47 @@ namespace LiteNetLib
         public bool EnableStatistics = false;
 
         /// <summary>
+        /// Moz fork: sender-side congestion control for reliable channels (ACK-based RTO, RACK loss detection,
+        /// congestion window). Local only, wire compatible with peers that do not enable it.
+        /// </summary>
+        public bool SenderCongestionControl = false;
+        public int CcInitialWindow = 64;
+        public int CcMinWindow = 16;
+        public int CcMaxWindow = 16384;
+        public double CcInitialRto = 300;
+        public double CcMinRto = 40;
+        public double CcMaxRto = 3000;
+        public double CcLossBeta = 0.7;
+        /// <summary>Queueing delay (ms above min RTT) treated as congestion; 0 disables the delay signal.</summary>
+        public double CcDelayThresholdMs = 0;
+        public double CcDelayThresholdFraction = 0.5;
+        public double CcDelayBeta = 0.85;
+        /// <summary>Pacing rate as a multiple of cwnd/srtt; 0 disables pacing.</summary>
+        public double CcPacingGain = 0;
+        /// <summary>Enable RACK-style early resend when a later-sent packet was acknowledged.</summary>
+        public bool CcRack = true;
+        /// <summary>BBR-style bandwidth/min-RTT model (true) or Reno-style loss-based window (false).</summary>
+        public bool CcModelBased = true;
+        public double CcCwndGain = 2.0;
+        public double CcPacingBurstMs = 2.0;
+        public double CcAckAggregationPackets = 16;
+        /// <summary>Loss rate per epoch that ends startup (queue overflow).</summary>
+        public double CcStartupLossExit = 0.05;
+        /// <summary>Loss rate per epoch above which the pacing rate is capped at the delivered rate (policers).</summary>
+        public double CcLossThreshold = 0.10;
+        public int CcLossMinPackets = 8;
+        public double CcLossEpochMs = 50;
+        public double CcBwHiGrowthPerEpoch = 0.10;
+        /// <summary>How long a loss-derived rate cap is held before probing above it again.</summary>
+        public double CcBwHiHoldMs = 1000;
+        /// <summary>Minimum duration of one bandwidth-filter slot (the filter keeps 10 slots).</summary>
+        public double CcMinFilterRoundMs = 20;
+        /// <summary>Below this min RTT, delivery rate is measured from ACK arrivals over this window instead of per packet.</summary>
+        public double CcMinRateIntervalMs = 10;
+        /// <summary>Floor for the RTT used in the BDP/cwnd computation.</summary>
+        public double CcMinBdpMs = 5;
+
+        /// <summary>
         /// NatPunchModule for NAT hole punching operations
         /// </summary>
         public readonly NatPunchModule NatPunchModule;
