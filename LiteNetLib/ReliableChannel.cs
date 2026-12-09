@@ -25,7 +25,7 @@ namespace LiteNetLib
             }
 
             //Returns true if there is a pending packet inside
-            public bool TrySend(long currentTime, NetPeer peer)
+            public bool TrySend(long currentTime, NetPeer peer, long rescueTicks = 0)
             {
                 if (_packet == null)
                     return false;
@@ -47,11 +47,16 @@ namespace LiteNetLib
                         if (packetHoldTime < resendDelay)
                         {
                             // RACK: a packet sent after this one (plus reordering slack) was already acknowledged.
-                            if (!peer.NetManager.CcRack || _timeStamp + cc.ReorderWindowTicks >= cc.RackSendTicks)
+                            // Head-of-line rescue (rescueTicks > 0): see SendNextPackets.
+                            bool rackLost = peer.NetManager.CcRack && _timeStamp + cc.ReorderWindowTicks < cc.RackSendTicks;
+                            bool rescue = rescueTicks > 0 && packetHoldTime >= rescueTicks;
+                            if (!rackLost && !rescue)
                                 return true;
                             fast = true;
                         }
                     }
+                    if (cc != null && !fast && !cc.CanTimeoutResend(currentTime))
+                        return true; // reorder-tolerant path: timeout resends are budgeted
                     if (cc != null && !cc.CanResend(currentTime))
                         return true; // paced: try again next update
                     NetDebug.Write($"[RC]Resend: {packetHoldTime}");
@@ -212,9 +217,19 @@ namespace LiteNetLib
                 {
                     // Congestion-controlled order: retransmissions first (they share the pacing budget and must not
                     // be starved by new data), then admit new packets while the window and pacer allow.
+                    // High-jitter paths: the window only slides past its oldest packet, so one packet stuck in a delay
+                    // spike holds up to DefaultWindowSize packets that already arrived. Once half the window is in use,
+                    // packets in its first quarter that are older than the model RTT are sent again; whichever copy
+                    // arrives first frees the window (stock LiteNet gets the same effect from blanket early resends).
+                    long rescueTicks = Peer.HighJitterPath &&
+                                       NetUtils.RelativeSequenceNumber(_localSeqence, _localWindowStart) >= _windowSize / 2
+                        ? cc.HolRescueTicks
+                        : 0;
+                    int offset = 0;
                     for (int pendingSeq = _localWindowStart; pendingSeq != _localSeqence; pendingSeq = (pendingSeq + 1) % NetConstants.MaxSequence)
                     {
-                        if (_pendingPackets[pendingSeq % _windowSize].TrySend(currentTime, Peer))
+                        if (_pendingPackets[pendingSeq % _windowSize].TrySend(currentTime, Peer,
+                                offset++ < _windowSize / 4 ? rescueTicks : 0))
                             hasPendingPackets = true;
                     }
                     lock (OutgoingQueue)

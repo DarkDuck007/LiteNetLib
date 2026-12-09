@@ -198,6 +198,26 @@ namespace LiteNetLib
         public int CongestionInFlight => Congestion?.InFlight ?? 0;
         public double CongestionBandwidthMbit => (Congestion?.BottleneckBandwidth ?? 0) * 1000 * _mtu * 8 / 1e6;
         public double CongestionMinRtt => Congestion?.MinRtt ?? 0;
+        public double CongestionReorderWindowMs => (Congestion?.ReorderWindowTicks ?? 0) / (double)TimeSpan.TicksPerMillisecond;
+
+        /// <summary>
+        /// The path below this peer reorders but does not lose packets (Moz MPRoam: LiteNet packets striped over several
+        /// TCP/WebSocket connections, where one connection stalls on its own TCP retransmit while the others keep
+        /// delivering). While set, RACK's reorder window follows the reordering actually seen, its resends are not
+        /// counted as congestion, and the RTO is at least CcReorderTolerantMinRto and 3 x SRTT.
+        /// </summary>
+        public volatile bool ReorderTolerantPath;
+
+        /// <summary>
+        /// The path has large delay jitter (hundreds of ms or more, mobile/satellite/congested links), opted into by
+        /// the application. Jitter makes the minimum RTT meaningless (a lucky packet crosses in a few ms while the
+        /// typical one takes a second) and reorders packets, which collapsed the congestion model to its minimum window
+        /// (~0.03 MiB/s where stock LiteNet managed 6 MiB/s). While set:
+        ///  - RACK's reorder window follows the reordering actually seen, up to max(300 ms, SRTT);
+        ///  - RACK resends are not counted as congestion;
+        ///  - the bandwidth-delay product and the delivery-rate sampling use max(min RTT, SRTT).
+        /// </summary>
+        public volatile bool HighJitterPath;
         public string CongestionState => Congestion?.State ?? "off";
 
         /// <summary>

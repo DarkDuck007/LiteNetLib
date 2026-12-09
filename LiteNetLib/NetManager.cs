@@ -281,6 +281,14 @@ namespace LiteNetLib
         public int CcMaxWindow = 16384;
         public double CcInitialRto = 300;
         public double CcMinRto = 40;
+
+        /// <summary>Minimum RTO in ms while a peer's <see cref="NetPeer.ReorderTolerantPath"/> is set.</summary>
+        public double CcReorderTolerantMinRto = 250;
+        /// <summary>
+        /// Timeout resends allowed per RTO period while <see cref="NetPeer.ReorderTolerantPath"/> is set (plus two per
+        /// ACK, up to this many); 0 = unlimited. See <see cref="CongestionController.CanTimeoutResend"/>.
+        /// </summary>
+        public int CcStreamRtoBurst = 16;
         public double CcMaxRto = 3000;
         public double CcLossBeta = 0.7;
         /// <summary>Queueing delay (ms above min RTT) treated as congestion; 0 disables the delay signal.</summary>
