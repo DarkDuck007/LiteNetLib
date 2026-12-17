@@ -88,6 +88,8 @@ namespace LiteNetLib
         private Mode _mode = Mode.Startup;
         private double _fullBw;
         private int _fullBwCount;
+        private long _drainSince;
+        private const double MinDrainLimitMs = 200;
         private int _cycleIndex;
         private long _cycleStamp;
         // Loss bound (policer protection): epoch loss accounting and a delivery-rate cap.
@@ -144,7 +146,7 @@ namespace LiteNetLib
             {
                 double ms = _hasRttSample ? Math.Max(2.0, Math.Min(_minRtt, _srtt) / 4.0) : 50.0;
                 long ticks = (long)(ms * TimeSpan.TicksPerMillisecond);
-                if (_peer.ReorderTolerantPath || _peer.HighJitterPath)
+                if (_peer.ReorderTolerantPath || HighJitter)
                 {
                     // Striped stream routes reorder by however long one TCP connection stalls (its own retransmit
                     // through a policer can take 200 ms+), while losses there happen only on the loopback hops.
@@ -155,13 +157,13 @@ namespace LiteNetLib
                     // High jitter: packets overtake each other by up to the RTT spread, so allow up to one RTO; a shorter
                     // window resent ~28% of a 1000 ms +-500 ms download, and every resend also lost its RTT sample
                     // (Karn), biasing SRTT towards the lucky fast packets.
-                    double maxMs = _peer.HighJitterPath
+                    double maxMs = HighJitter
                         ? Math.Max(TolerantMaxReorderMs, Math.Max(_srtt + 4.0 * _rttVar, RttHi))
-                        : TolerantMaxReorderMs;
+                        : OnOutboundPath ? Math.Max(TolerantMaxReorderMs, 2.0 * _srtt) : TolerantMaxReorderMs;
                     ticks = Math.Max(ticks, Math.Min(seen, (long)(maxMs * TimeSpan.TicksPerMillisecond)));
                     // A packet declared lost too early is resent, and the ACK for it no longer counts as reordering
                     // (it is ambiguous), so on a jittery path the window could never learn: start from the RTT spread.
-                    if (_peer.HighJitterPath && _hasRttSample)
+                    if (HighJitter && _hasRttSample)
                         ticks = Math.Max(ticks, (long)(Math.Min(4.0 * _rttVar, maxMs) * TimeSpan.TicksPerMillisecond));
                 }
                 return ticks;
@@ -181,8 +183,67 @@ namespace LiteNetLib
             }
         }
 
+        /// <summary>The packets leave through the manager's outbound path, which does the congestion control.</summary>
+        public bool OnOutboundPath => _manager.OutboundPathActive;
+
+        /// <summary>The jitter-tolerant model is for UDP; on an outbound path the RTT contains that path's own queue.</summary>
+        public bool HighJitter => _peer.HighJitterPath && _overtaking && !OnOutboundPath;
+
+        // The high-jitter mode is right only where packets overtake each other. A loaded mobile or Wi-Fi link also shows
+        // large RTT changes, but in order: that is its queue, and a window sized with it only grows the queue until it
+        // overflows (24-45% of a cellular download was resent, and transfers over a shallow buffer died). So the mode starts
+        // engaged (a wrong first RTT sample cannot be recovered from otherwise), leaves after OrderedWindowsToLeave judged
+        // windows in order, and returns with the first one that is not.
+        private const int JudgedAcks = 128;
+        private const double OvertakingShare = 0.10;
+        private const int OrderedWindowsToLeave = 2;
+        private const double OvertakenMs = 10;
+        private volatile bool _overtaking = true;
+        private int _judgedAcks;
+        private int _overtakenAcks;
+        private int _orderedWindows;
+
+        /// <summary>Whether this ACK shows that later packets had arrived well before; called with the lock held.</summary>
+        private void JudgeOrderLocked(long lateTicks)
+        {
+            if (lateTicks > Math.Max(OvertakenMs, _minRtt == double.MaxValue ? 0 : _minRtt / 8) * TimeSpan.TicksPerMillisecond)
+                _overtakenAcks++;
+            if (++_judgedAcks < JudgedAcks)
+                return;
+            bool overtaking = _overtakenAcks > OvertakingShare * _judgedAcks;
+            _judgedAcks = 0;
+            _overtakenAcks = 0;
+            if (overtaking)
+            {
+                _orderedWindows = 0;
+                if (!_overtaking)
+                {
+                    _overtaking = true;
+                    if (_peer.HighJitterPath)
+                        RestartModelLocked();
+                }
+            }
+            else if (_overtaking && ++_orderedWindows >= OrderedWindowsToLeave)
+            {
+                _overtaking = false;
+                if (_peer.HighJitterPath)
+                    RestartModelLocked();
+            }
+        }
+
+        /// <summary>The bandwidth was measured with the other mode's window; find it again.</summary>
+        private void RestartModelLocked()
+        {
+            _mode = Mode.Startup;
+            _fullBw = 0;
+            _fullBwCount = 0;
+        }
+
         public bool CanSendNew(long nowTicks)
         {
+            INetOutboundPath path = _manager.OutboundPath;
+            if (path != null && path.IsActive)
+                return path.HasRoom;
             lock (_lock)
             {
                 if (_inFlight >= (int)_cwnd)
@@ -198,33 +259,51 @@ namespace LiteNetLib
         /// tick would hit the same limit again.</summary>
         public bool CanResend(long nowTicks)
         {
+            INetOutboundPath path = _manager.OutboundPath;
+            if (path != null && path.IsActive)
+                return path.HasRoom;
             lock (_lock)
                 return TakePacingTokenLocked(nowTicks);
         }
 
         private bool TakePacingTokenLocked(long nowTicks)
         {
-            {
-                double rate; // packets per ms
-                if (_manager.CcModelBased)
-                    rate = _btlBw > 0 ? Math.Min(PacingGain * _btlBw, _bwHi) : 0;
-                else
-                    rate = _manager.CcPacingGain > 0 && _hasRttSample ? _manager.CcPacingGain * _cwnd / Math.Max(1.0, _srtt) : 0;
-                if (rate <= 0)
-                    return true;
-
-                double elapsedMs = (nowTicks - _paceLastTicks) / (double)TimeSpan.TicksPerMillisecond;
-                _paceLastTicks = nowTicks;
-                double burst = Math.Max(8.0, rate * Math.Max(_manager.CcPacingBurstMs, 1.5 * _tickMs));
-                _paceTokens = Math.Min(burst, _paceTokens + elapsedMs * rate);
-                if (_paceTokens < 1.0)
-                {
-                    _lastBlockedTicks = nowTicks;
-                    return false;
-                }
-                _paceTokens -= 1.0;
+            double rate = PacingRateLocked();
+            if (rate <= 0)
                 return true;
+            RefillPacingLocked(nowTicks, rate, false);
+            if (_paceTokens < 1.0)
+            {
+                _lastBlockedTicks = nowTicks;
+                return false;
             }
+            _paceTokens -= 1.0;
+            return true;
+        }
+
+        /// <summary>Packets per ms, or 0 while nothing has been measured yet.</summary>
+        private double PacingRateLocked()
+        {
+            if (_manager.CcModelBased)
+                return _btlBw > 0 ? Math.Min(PacingGain * _btlBw, _bwHi) : 0;
+            return _manager.CcPacingGain > 0 && _hasRttSample ? _manager.CcPacingGain * _cwnd / Math.Max(1.0, _srtt) : 0;
+        }
+
+        /// <summary>
+        /// Adds the credit for the time since the last refill. OnTick refills on every tick, busy or idle, so a long gap
+        /// means this process was not running (stolen CPU on a shared host, a suspended or overloaded machine), never
+        /// that it had nothing to send. That time is credited up to CcPacingCatchUpMs: discarding it kept the rate below
+        /// the estimate, the lower delivery rate became the next estimate, and a path that carries 170 Mbit/s ended at 1.
+        /// </summary>
+        private void RefillPacingLocked(long nowTicks, double rate, bool tick)
+        {
+            double elapsedMs = Math.Max(0, (nowTicks - _paceLastTicks) / (double)TimeSpan.TicksPerMillisecond);
+            _paceLastTicks = nowTicks;
+            double burst = Math.Max(8.0, rate * Math.Max(_manager.CcPacingBurstMs, 1.5 * _tickMs));
+            double limit = Math.Max(burst, rate * Math.Min(elapsedMs, _manager.CcPacingCatchUpMs));
+            // Within a tick, credit from a late one stays until it is used; the next tick takes back what is left over.
+            if (tick || _paceTokens < limit)
+                _paceTokens = Math.Min(limit, _paceTokens + elapsedMs * rate);
         }
 
         public void OnNewPacketSent() => Interlocked.Increment(ref _inFlight);
@@ -235,6 +314,12 @@ namespace LiteNetLib
         {
             if (deltaTimeMs > 0 && deltaTimeMs < 1000)
                 _tickMs = 0.9 * _tickMs + 0.1 * deltaTimeMs;
+            lock (_lock)
+            {
+                double rate = PacingRateLocked();
+                if (rate > 0)
+                    RefillPacingLocked(DateTime.UtcNow.Ticks, rate, true);
+            }
             // Halve the remembered reordering after a quiet period, so a past stall does not slow loss recovery forever.
             long seen = Interlocked.Read(ref _reorderSeenTicks);
             if (seen != 0)
@@ -295,6 +380,28 @@ namespace LiteNetLib
             }
         }
 
+        private long _pathChangedTicks; // when
+        private long _pathChangeTicks;  // minus one resend delay
+        /// <summary>Packets last sent before this moment are due, however long their resend delay has become.</summary>
+        public long DueBeforeTicks => Interlocked.Read(ref _pathChangeTicks);
+
+        /// <summary>See <see cref="NetPeer.NotePathChange"/>. What was sent within one normal delay may still be acknowledged.</summary>
+        public void NotePathChange(long nowTicks)
+        {
+            Interlocked.Exchange(ref _pathChangeTicks, nowTicks - (long)(ResendDelay(0) * TimeSpan.TicksPerMillisecond));
+            lock (_lock)
+            {
+                // What was lost or late because of the outage says nothing about the bandwidth. Counted as an overflow during
+                // Startup, 40 packets lost in 5 s of outage capped an upload at 0.1 Mbit/s, and it took 5 s to grow back.
+                _pathChangedTicks = nowTicks;
+                _deliveredTime = nowTicks;
+                _firstSentTime = nowTicks;
+                _epochStart = nowTicks;
+                _epochDelivered = 0;
+                _epochLost = 0;
+            }
+        }
+
         /// <summary>Resend delay in milliseconds for a packet that was already sent `retries` + 1 times.</summary>
         public double ResendDelay(int retries)
         {
@@ -313,7 +420,7 @@ namespace LiteNetLib
             // High jitter: an RTO from the (low-biased) SRTT resent ~24% of a 300 ms +-100 ms download spuriously, and
             // those resends ate the paced budget, so the delivery-rate estimate shrank with them. Wait for the slowest
             // recent packet instead; real loss then takes about one worst-case RTT to repair, like stock LiteNet.
-            if (_peer.HighJitterPath)
+            if (HighJitter)
             {
                 rto = Math.Max(rto, 1.25 * RttHi);
                 // Never below stock LiteNet's ping-based delay: pings are not subject to Karn's rule, so this holds
@@ -331,7 +438,8 @@ namespace LiteNetLib
             // Only unambiguous (never retransmitted) packets advance RACK; otherwise an ACK for the original
             // transmission would carry the retransmission's timestamp and declare everything older lost.
             long rack = retries == 0 ? Interlocked.Read(ref _rackSendTicks) : long.MaxValue;
-            if (retries == 0 && sendTicks < rack && (_peer.ReorderTolerantPath || _peer.HighJitterPath))
+            long rackBefore = rack;
+            if (retries == 0 && sendTicks < rack && (_peer.ReorderTolerantPath || HighJitter))
             {
                 long reorder = rack - sendTicks;
                 long seen = Interlocked.Read(ref _reorderSeenTicks);
@@ -357,7 +465,7 @@ namespace LiteNetLib
             {
                 bool rttSample = false;
                 double sample = 0;
-                if (retries > 0 && _peer.HighJitterPath)
+                if (retries > 0 && HighJitter)
                 {
                     // Ambiguous ACK (Karn): whichever copy it answers, the RTT was at least the time since the last
                     // copy was sent. Without this a lucky first sample (1.6 ms on a 2000 ms path) kept the RTO so short
@@ -400,6 +508,18 @@ namespace LiteNetLib
                     }
                 }
 
+                if (retries == 0 && !OnOutboundPath)
+                    JudgeOrderLocked(rackBefore - sendTicks);
+
+                if (OnOutboundPath)
+                {
+                    // The model describes the UDP path; keep what it knew for the return to it.
+                    _delivered++;
+                    _deliveredTime = nowTicks;
+                    _firstSentTime = sendTicks;
+                    return;
+                }
+
                 if (_manager.CcModelBased)
                 {
                     OnAckedModel(sendTicks, st, nowTicks);
@@ -433,7 +553,7 @@ namespace LiteNetLib
             // milliseconds, so Startup saw its three "rounds" without growth in under a second and exited at a fraction
             // of the link rate; there a round also lasts at least the model RTT.
             if (st.Delivered >= _nextRoundDelivered &&
-                (!_peer.HighJitterPath || nowTicks - _roundStamp >= Math.Max(ModelRtt, RttHi) * TimeSpan.TicksPerMillisecond))
+                (!HighJitter || nowTicks - _roundStamp >= Math.Max(ModelRtt, RttHi) * TimeSpan.TicksPerMillisecond))
             {
                 _roundStamp = nowTicks;
                 _nextRoundDelivered = _delivered;
@@ -452,7 +572,11 @@ namespace LiteNetLib
             double interval = Math.Max(sendElapsed, ackElapsed);
             double minRateInterval = _manager.CcMinRateIntervalMs;
             double modelRtt = ModelRtt;
-            if (_hasRttSample && modelRtt >= minRateInterval)
+            if (st.DeliveredTime < _pathChangedTicks)
+            {
+                // Its interval contains an outage.
+            }
+            else if (_hasRttSample && modelRtt >= minRateInterval)
             {
                 if (interval >= modelRtt * 0.5)
                 {
@@ -493,8 +617,18 @@ namespace LiteNetLib
             }
 
             // RTT floor: on very short paths, ACK-tick jitter is a large share of the RTT.
-            double bdp = EffectiveBw * Math.Max(modelRtt, _manager.CcMinBdpMs);
-            if (_mode == Mode.Drain && _inFlight <= bdp)
+            // On mobile and Wi-Fi links the minimum is a lucky packet too (cellular: 20 ms, typically 35-50 ms), and a window
+            // sized with it was always full: each bandwidth sample then came out a little lower than the last, down to half
+            // of the link rate. Pacing still holds the rate, so on a steady path the larger window is not used.
+            double windowRtt = Math.Max(Math.Max(modelRtt, _manager.CcMinBdpMs),
+                Math.Min(_manager.CcShortRttWindowMs, 2.5 * modelRtt));
+            double bdp = EffectiveBw * windowRtt;
+            if (_mode != Mode.Drain)
+                _drainSince = nowTicks;
+            // Drain sends at a third of the bandwidth, so its own samples lower the estimate it is waiting to reach. With
+            // lost packets in flight it never got there and the transfer died (seen at 0 Mbit/s for good): limit its time.
+            double maxDrainMs = Math.Max(MinDrainLimitMs, 4.0 * Math.Max(modelRtt, _hasRttSample ? _srtt : 0));
+            if (_mode == Mode.Drain && (_inFlight <= bdp || nowTicks - _drainSince > maxDrainMs * TimeSpan.TicksPerMillisecond))
             {
                 _mode = Mode.ProbeBw;
                 _cycleStamp = nowTicks;
@@ -535,7 +669,7 @@ namespace LiteNetLib
             get
             {
                 double min = _minRtt == double.MaxValue ? 100 : _minRtt;
-                if (!_peer.HighJitterPath || !_hasRttSample)
+                if (!HighJitter || !_hasRttSample)
                     return min;
                 // Slow packets hold window room for up to the RTT spread: SRTT plus two deviations, and at least half
                 // the slowest recent sample (SRTT itself is biased low, see _rttHi).
@@ -657,7 +791,8 @@ namespace LiteNetLib
             _btlBw = max;
         }
 
-        public void OnResend(long nowTicks, bool fast)
+        /// <param name="sentTicks">When the copy that is replaced now was sent.</param>
+        public void OnResend(long nowTicks, long sentTicks, bool fast)
         {
             Interlocked.Increment(ref Retransmits);
             if (fast) Interlocked.Increment(ref FastRetransmits);
@@ -666,7 +801,7 @@ namespace LiteNetLib
             {
                 // Only RACK losses (a later-sent packet was delivered) are congestion evidence; a timer resend may
                 // be spurious (delay spike, lost ACKs).
-                if (fast && !_peer.ReorderTolerantPath && !_peer.HighJitterPath)
+                if (fast && sentTicks >= _pathChangedTicks && !_peer.ReorderTolerantPath && !HighJitter)
                     _epochLost++;
                 if (!_manager.CcModelBased)
                     ReduceLocked(nowTicks, _manager.CcLossBeta);

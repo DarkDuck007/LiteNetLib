@@ -276,11 +276,32 @@ namespace LiteNetLib
         /// congestion window). Local only, wire compatible with peers that do not enable it.
         /// </summary>
         public bool SenderCongestionControl = false;
+        /// <summary>
+        /// Moz fork: takes packets (data, start, length) in place of the UDP socket; false = use the socket. Unlike
+        /// <see cref="OutboundPath"/> it may lose packets like UDP does, so congestion control goes on as usual. Their bytes
+        /// are not counted here. Called from several threads.
+        /// </summary>
+        public volatile Func<byte[], int, int, bool> SendOverride;
+        /// <summary>Moz fork: see <see cref="INetOutboundPath"/>; null = always the UDP socket.</summary>
+        public volatile INetOutboundPath OutboundPath;
+        internal bool OutboundPathActive
+        {
+            get
+            {
+                INetOutboundPath path = OutboundPath;
+                return path != null && path.IsActive;
+            }
+        }
+        /// <summary>
+        /// Minimum time between two ACK packets of one channel while the outbound path is active. An ACK packet holds the
+        /// whole 2048-packet bitmap (261 bytes), so one per 1 ms tick and channel would fill a slow uplink by itself.
+        /// </summary>
+        public double OutboundPathAckIntervalMs = 5;
         public int CcInitialWindow = 64;
         public int CcMinWindow = 16;
         public int CcMaxWindow = 16384;
         public double CcInitialRto = 300;
-        public double CcMinRto = 40;
+        public double CcMinRto = 100;
 
         /// <summary>Minimum RTO in ms while a peer's <see cref="NetPeer.ReorderTolerantPath"/> is set.</summary>
         public double CcReorderTolerantMinRto = 250;
@@ -303,6 +324,8 @@ namespace LiteNetLib
         public bool CcModelBased = true;
         public double CcCwndGain = 2.0;
         public double CcPacingBurstMs = 2.0;
+        /// <summary>The longest stall of the update loop that pacing makes up for.</summary>
+        public double CcPacingCatchUpMs = 100.0;
         public double CcAckAggregationPackets = 16;
         /// <summary>Loss rate per epoch that ends startup (queue overflow).</summary>
         public double CcStartupLossExit = 0.05;
@@ -319,6 +342,8 @@ namespace LiteNetLib
         public double CcMinRateIntervalMs = 10;
         /// <summary>Floor for the RTT used in the BDP/cwnd computation.</summary>
         public double CcMinBdpMs = 5;
+        /// <summary>On paths with a shorter RTT the window is sized for up to 2.5 x the min RTT, at most this.</summary>
+        public double CcShortRttWindowMs = 50;
 
         /// <summary>
         /// NatPunchModule for NAT hole punching operations
@@ -344,6 +369,9 @@ namespace LiteNetLib
         /// IPv6 support
         /// </summary>
         public bool IPv6Enabled = true;
+
+        /// <summary>Called for every socket just before it is bound, e.g. to tie it to one network interface.</summary>
+        public Action<Socket> PrepareSocket;
 
         /// <summary>
         /// Override MTU for all new peers registered in this NetManager, will ignores MTU Discovery!

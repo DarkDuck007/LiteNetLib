@@ -193,6 +193,8 @@ namespace LiteNetLib
         internal readonly CongestionController Congestion;
         public double CongestionWindow => Congestion?.Cwnd ?? 0;
         public double SmoothedAckRtt => Congestion?.SmoothedRtt ?? 0;
+        /// <summary><see cref="HighJitterPath"/> is set and packets really overtake each other at the moment.</summary>
+        public bool HighJitterEngaged => Congestion?.HighJitter ?? false;
         public long CongestionRetransmits => Congestion?.Retransmits ?? 0;
         public long CongestionFastRetransmits => Congestion?.FastRetransmits ?? 0;
         public int CongestionInFlight => Congestion?.InFlight ?? 0;
@@ -207,6 +209,23 @@ namespace LiteNetLib
         /// counted as congestion, and the RTO is at least CcReorderTolerantMinRto and 3 x SRTT.
         /// </summary>
         public volatile bool ReorderTolerantPath;
+
+        /// <summary>The first packet after this long a silence shows that the path works again.</summary>
+        private const int SilenceMs = 1000;
+
+        /// <summary>
+        /// Moz fork: packets reach the other side again, or take another way now. What has not been acknowledged is sent again
+        /// as soon as the normal resend delay allows, instead of after a delay that doubled with every attempt in between.
+        /// </summary>
+        public void NotePathChange() => Congestion?.NotePathChange(DateTime.UtcNow.Ticks);
+
+        private const int OutboundPathQuantum = 8;
+        private const int MaxSendRounds = 64;
+        private const int ChannelQuantum = 16;
+        // Per-tick sending state for the channels, logic thread only.
+        internal int SendQuantum = int.MaxValue;
+        internal bool FirstSendRound = true;
+        internal int AdmittedPackets;
 
         /// <summary>
         /// The path has large delay jitter (hundreds of ms or more, mobile/satellite/congested links), opted into by
@@ -1156,7 +1175,8 @@ namespace LiteNetLib
                 NetManager.PoolRecycle(packet);
                 return;
             }
-            Interlocked.Exchange(ref _timeSinceLastPacket, 0);
+            if (Interlocked.Exchange(ref _timeSinceLastPacket, 0) > SilenceMs)
+                NotePathChange();
 
             NetDebug.Write($"[RR]PacketProperty: {packet.Property}");
             switch (packet.Property)
@@ -1247,12 +1267,12 @@ namespace LiteNetLib
             if (_mergeCount > 1)
             {
                 NetDebug.Write("[P]Send merged: " + _mergePos + ", count: " + _mergeCount);
-                bytesSent = NetManager.SendRaw(_mergeData.RawData, 0, NetConstants.HeaderSize + _mergePos, _remoteEndPoint);
+                bytesSent = NetManager.SendRaw(_mergeData.RawData, 0, NetConstants.HeaderSize + _mergePos, _remoteEndPoint, _mergeTicket);
             }
             else
             {
                 //Send without length information and merging
-                bytesSent = NetManager.SendRaw(_mergeData.RawData, NetConstants.HeaderSize + 2, _mergePos - 2, _remoteEndPoint);
+                bytesSent = NetManager.SendRaw(_mergeData.RawData, NetConstants.HeaderSize + 2, _mergePos - 2, _remoteEndPoint, _mergeTicket);
             }
 
             if (NetManager.EnableStatistics)
@@ -1263,9 +1283,13 @@ namespace LiteNetLib
 
             _mergePos = 0;
             _mergeCount = 0;
+            _mergeTicket = null;
         }
 
-        internal void SendUserData(NetPacket packet)
+        private OutboundTicket _mergeTicket;
+
+        /// <summary>The ticket says where the packet went; null while the packets go over UDP.</summary>
+        internal OutboundTicket SendUserData(NetPacket packet)
         {
             packet.ConnectionNumber = _connectNum;
             int mergedPacketSize = NetConstants.HeaderSize + packet.Size + 2;
@@ -1273,7 +1297,8 @@ namespace LiteNetLib
             if (mergedPacketSize + sizeTreshold >= _mtu)
             {
                 NetDebug.Write(NetLogLevel.Trace, "[P]SendingPacket: " + packet.Property);
-                int bytesSent = NetManager.SendRaw(packet, _remoteEndPoint);
+                OutboundTicket ticket = NetManager.OutboundPathActive ? new OutboundTicket() : null;
+                int bytesSent = NetManager.SendRaw(packet.RawData, 0, packet.Size, _remoteEndPoint, ticket);
 
                 if (NetManager.EnableStatistics)
                 {
@@ -1281,7 +1306,7 @@ namespace LiteNetLib
                     Statistics.AddBytesSent(bytesSent);
                 }
 
-                return;
+                return ticket;
             }
             if (_mergePos + mergedPacketSize > _mtu)
                 SendMerged();
@@ -1291,6 +1316,9 @@ namespace LiteNetLib
             _mergePos += packet.Size + 2;
             _mergeCount++;
             //DebugWriteForce("Merged: " + _mergePos + "/" + (_mtu - 2) + ", count: " + _mergeCount);
+            if (_mergeTicket == null && NetManager.OutboundPathActive)
+                _mergeTicket = new OutboundTicket();
+            return _mergeTicket;
         }
 
         internal void Update(int deltaTime)
@@ -1373,17 +1401,34 @@ namespace LiteNetLib
             UpdateMtuLogic(deltaTime);
 
             //Pending send
-            int count = _channelSendQueue.Count;
-            while (count-- > 0)
+            bool onPath = Congestion != null && NetManager.OutboundPathActive;
+            // The channels compete for the congestion window (or an outbound path's room): they take turns in small quanta.
+            // Otherwise the first busy channel uses it all up on every tick and the others never get to send.
+            bool takeTurns = onPath || (Congestion != null && _channelSendQueue.Count > 1);
+            SendQuantum = onPath ? OutboundPathQuantum : takeTurns ? ChannelQuantum : int.MaxValue;
+            FirstSendRound = true;
+            // Resends are looked for once per tick.
+            for (int round = 0; round < MaxSendRounds; round++)
             {
-                if (!_channelSendQueue.TryDequeue(out var channel))
-                    break;
-                if (channel.SendAndCheckQueue())
+                AdmittedPackets = 0;
+                int count = _channelSendQueue.Count;
+                while (count-- > 0)
                 {
-                    // still has something to send, re-add it to the send queue
-                    _channelSendQueue.Enqueue(channel);
+                    if (!_channelSendQueue.TryDequeue(out var channel))
+                        break;
+                    if (channel.SendAndCheckQueue())
+                    {
+                        // still has something to send, re-add it to the send queue
+                        _channelSendQueue.Enqueue(channel);
+                    }
                 }
+                FirstSendRound = false;
+                if (!takeTurns || AdmittedPackets == 0)
+                    break;
             }
+            // The next tick starts with another channel.
+            if (takeTurns && _channelSendQueue.Count > 1 && _channelSendQueue.TryDequeue(out var first))
+                _channelSendQueue.Enqueue(first);
 
             lock (_unreliableChannel)
             {

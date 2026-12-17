@@ -11,6 +11,30 @@ namespace LiteNetLib
             private bool _isSent;
             private int _retries;
             private CcSendState _ccState;
+            private OutboundTicket _ticket;
+            private long _deliveredSeen;
+            private const long AckGraceTicks = 150 * TimeSpan.TicksPerMillisecond;
+
+            /// <summary>
+            /// What the outbound route knows about this packet: true = lost, false = on its way or just arrived,
+            /// null = unknown (UDP, or the route is stuck), so the timers decide.
+            /// </summary>
+            private bool? LostOnRoute(long currentTime, CongestionController cc)
+            {
+                INetOutboundRoute route = _ticket?.Route;
+                if (route == null)
+                    return null;
+                if (_deliveredSeen != 0 || route.HasDelivered(_ticket.Position))
+                {
+                    // Arrived at the other end, but its LiteNet may still have dropped it (full loopback socket buffer).
+                    if (_deliveredSeen == 0)
+                        _deliveredSeen = currentTime;
+                    return currentTime - _deliveredSeen > Math.Max(AckGraceTicks, (long)(cc.SmoothedRtt * TimeSpan.TicksPerMillisecond));
+                }
+                if (route.IsClosed)
+                    return true;
+                return route.IsStuck ? null : (bool?)false;
+            }
 
             public override string ToString()
             {
@@ -31,7 +55,7 @@ namespace LiteNetLib
                     return false;
 
                 var cc = peer.Congestion;
-                bool fast = false;
+                bool fast = false, due = false;
                 if (_isSent) //check send time
                 {
                     double packetHoldTime = currentTime - _timeStamp;
@@ -43,8 +67,19 @@ namespace LiteNetLib
                     }
                     else
                     {
+                        bool? lost = LostOnRoute(currentTime, cc);
+                        if (lost == false)
+                            return true;
                         double resendDelay = cc.ResendDelay(_retries) * TimeSpan.TicksPerMillisecond;
-                        if (packetHoldTime < resendDelay)
+                        if (lost == true)
+                        {
+                            fast = true;
+                        }
+                        else if (_timeStamp < cc.DueBeforeTicks)
+                        {
+                            due = true;
+                        }
+                        else if (packetHoldTime < resendDelay)
                         {
                             // RACK: a packet sent after this one (plus reordering slack) was already acknowledged.
                             // Head-of-line rescue (rescueTicks > 0): see SendNextPackets.
@@ -60,14 +95,16 @@ namespace LiteNetLib
                     if (cc != null && !cc.CanResend(currentTime))
                         return true; // paced: try again next update
                     NetDebug.Write($"[RC]Resend: {packetHoldTime}");
-                    _retries++;
-                    cc?.OnResend(currentTime, fast);
+                    // Failed attempts before the path changed say nothing about it as it is now.
+                    _retries = due ? 1 : _retries + 1;
+                    cc?.OnResend(currentTime, _timeStamp, fast);
                 }
                 if (cc != null)
                     _ccState = cc.GetSendState(currentTime);
                 _timeStamp = currentTime;
                 _isSent = true;
-                peer.SendUserData(_packet);
+                _deliveredSeen = 0;
+                _ticket = peer.SendUserData(_packet);
                 return true;
             }
 
@@ -78,6 +115,7 @@ namespace LiteNetLib
                     peer.Congestion?.OnAcked(_timeStamp, _retries, _ccState, currentTime);
                     peer.RecycleAndDeliver(_packet);
                     _packet = null;
+                    _ticket = null;
                     return true;
                 }
                 return false;
@@ -95,6 +133,7 @@ namespace LiteNetLib
         private int _remoteWindowStart;
 
         private bool _mustSendAcks;
+        private long _lastAckTicks;
 
         private readonly DeliveryMethod _deliveryMethod;
         private readonly bool _ordered;
@@ -199,15 +238,17 @@ namespace LiteNetLib
 
         protected override bool SendNextPackets()
         {
-            if (_mustSendAcks)
+            long currentTime = DateTime.UtcNow.Ticks;
+            if (_mustSendAcks && (!Peer.NetManager.OutboundPathActive ||
+                currentTime - _lastAckTicks >= Peer.NetManager.OutboundPathAckIntervalMs * TimeSpan.TicksPerMillisecond))
             {
                 _mustSendAcks = false;
+                _lastAckTicks = currentTime;
                 NetDebug.Write("[RR]SendAcks");
                 lock(_outgoingAcks)
                     Peer.SendUserData(_outgoingAcks);
             }
 
-            long currentTime = DateTime.UtcNow.Ticks;
             bool hasPendingPackets = false;
 
             lock (_pendingPackets)
@@ -221,20 +262,23 @@ namespace LiteNetLib
                     // spike holds up to DefaultWindowSize packets that already arrived. Once half the window is in use,
                     // packets in its first quarter that are older than the model RTT are sent again; whichever copy
                     // arrives first frees the window (stock LiteNet gets the same effect from blanket early resends).
-                    long rescueTicks = Peer.HighJitterPath &&
+                    long rescueTicks = cc.HighJitter &&
                                        NetUtils.RelativeSequenceNumber(_localSeqence, _localWindowStart) >= _windowSize / 2
                         ? cc.HolRescueTicks
                         : 0;
                     int offset = 0;
-                    for (int pendingSeq = _localWindowStart; pendingSeq != _localSeqence; pendingSeq = (pendingSeq + 1) % NetConstants.MaxSequence)
+                    if (!Peer.FirstSendRound)
+                        hasPendingPackets = _localWindowStart != _localSeqence;
+                    else for (int pendingSeq = _localWindowStart; pendingSeq != _localSeqence; pendingSeq = (pendingSeq + 1) % NetConstants.MaxSequence)
                     {
                         if (_pendingPackets[pendingSeq % _windowSize].TrySend(currentTime, Peer,
                                 offset++ < _windowSize / 4 ? rescueTicks : 0))
                             hasPendingPackets = true;
                     }
+                    int quantum = Peer.SendQuantum;
                     lock (OutgoingQueue)
                     {
-                        while (OutgoingQueue.Count > 0)
+                        while (OutgoingQueue.Count > 0 && quantum-- > 0)
                         {
                             int rel = NetUtils.RelativeSequenceNumber(_localSeqence, _localWindowStart);
                             if (rel >= _windowSize || !cc.CanSendNew(currentTime))
@@ -245,6 +289,7 @@ namespace LiteNetLib
                             int idx = _localSeqence % _windowSize;
                             _pendingPackets[idx].Init(netPacket);
                             cc.OnNewPacketSent();
+                            Peer.AdmittedPackets++;
                             _localSeqence = (_localSeqence + 1) % NetConstants.MaxSequence;
                             _pendingPackets[idx].TrySend(currentTime, Peer);
                             hasPendingPackets = true;

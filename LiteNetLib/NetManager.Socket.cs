@@ -160,7 +160,7 @@ namespace LiteNetLib
 
             //All ok!
             //NetDebug.WriteForce($"[R]Received data from {endPoint}, result: {packet.Size}");
-            OnMessageReceived(packet, endPoint);
+            OnSocketPacket(packet, endPoint);
             packet = PoolGetPacket(NetConstants.MaxPacketSize);
             return true;
         }
@@ -235,7 +235,99 @@ namespace LiteNetLib
         {
             var packet = PoolGetPacket(NetConstants.MaxPacketSize);
             packet.Size = s.ReceiveFrom(packet.RawData, 0, NetConstants.MaxPacketSize, SocketFlags.None, ref bufferEndPoint);
-            OnMessageReceived(packet, (IPEndPoint)bufferEndPoint);
+            OnSocketPacket(packet, (IPEndPoint)bufferEndPoint);
+        }
+
+        // Moz fork: packets that arrived over the outbound path's connections. Passing them through the loopback socket
+        // instead lost whole bursts: its buffer is a few hundred KB (rmem_max), and eight connections fill that at once.
+        private const int MaxInjectedBytes = 64 * 1024 * 1024;
+        private readonly object _injectLock = new object();
+        private readonly object _receiveLock = new object();
+        private List<(NetPacket Packet, IPEndPoint From)> _injected = new List<(NetPacket, IPEndPoint)>();
+        private int _injectedBytes;
+
+        /// <summary>
+        /// Moz fork: bytes given to <see cref="InjectReceived"/> and not processed yet. Whoever reads the connections should
+        /// pause while this is large: their TCP then holds the sender back, instead of seconds of data piling up here.
+        /// </summary>
+        public int InjectedBacklogBytes => Volatile.Read(ref _injectedBytes);
+        private bool _injectThreadRunning;
+
+        private void OnSocketPacket(NetPacket packet, IPEndPoint from)
+        {
+            if (!_injectThreadRunning)
+            {
+                OnMessageReceived(packet, from);
+                return;
+            }
+            lock (_receiveLock)
+                OnMessageReceived(packet, from);
+        }
+
+        /// <summary>
+        /// Moz fork: processes a packet as if <paramref name="from"/> had sent it to this manager's socket, on a thread of
+        /// its own and never at the same time as the socket's packets. Thread-safe; does not block.
+        /// </summary>
+        /// <returns>False when not running, or with too much waiting (the packet is dropped, like by a full socket).</returns>
+        public bool InjectReceived(byte[] data, int start, int length, IPEndPoint from)
+        {
+            if (!IsRunning || length <= 0 || length > NetConstants.MaxPacketSize)
+                return false;
+            NetPacket packet = PoolGetPacket(length);
+            Buffer.BlockCopy(data, start, packet.RawData, 0, length);
+            lock (_injectLock)
+            {
+                if (_injectedBytes > MaxInjectedBytes)
+                    return false;
+                Interlocked.Add(ref _injectedBytes, length);
+                _injected.Add((packet, from));
+                if (!_injectThreadRunning)
+                {
+                    _injectThreadRunning = true;
+                    new Thread(InjectLogic) { Name = $"InjectThread({LocalPort})", IsBackground = true }.Start();
+                }
+                else if (_injected.Count == 1)
+                {
+                    Monitor.Pulse(_injectLock);
+                }
+            }
+            return true;
+        }
+
+        private void InjectLogic()
+        {
+            var batch = new List<(NetPacket Packet, IPEndPoint From)>();
+            while (true)
+            {
+                lock (_injectLock)
+                {
+                    while (_injected.Count == 0 && IsRunning)
+                        Monitor.Wait(_injectLock, 500);
+                    if (!IsRunning)
+                    {
+                        _injected.Clear();
+                        Volatile.Write(ref _injectedBytes, 0);
+                        _injectThreadRunning = false;
+                        return;
+                    }
+                    (batch, _injected) = (_injected, batch);
+                }
+                foreach ((NetPacket packet, IPEndPoint from) in batch)
+                {
+                    int size = packet.Size; // the packet is recycled while it is processed
+                    try
+                    {
+                        lock (_receiveLock)
+                            OnMessageReceived(packet, from);
+                    }
+                    catch (Exception e)
+                    {
+                        NetDebug.WriteError("[NM] InjectThread error: " + e);
+                    }
+                    Interlocked.Add(ref _injectedBytes, -size);
+                }
+                batch.Clear();
+            }
         }
 
         private void ReceiveLogic()
@@ -423,6 +515,18 @@ namespace LiteNetLib
                     }
                 }
             }
+            if (PrepareSocket != null)
+            {
+                try
+                {
+                    PrepareSocket(socket);
+                }
+                catch (SocketException e)
+                {
+                    NetDebug.WriteError($"[B]Preparing the socket failed: {e.SocketErrorCode}");
+                    return false;
+                }
+            }
             //Bind
             try
             {
@@ -492,10 +596,30 @@ namespace LiteNetLib
             return SendRaw(packet.RawData, 0, packet.Size, remoteEndPoint);
         }
 
-        internal int SendRaw(byte[] message, int start, int length, IPEndPoint remoteEndPoint)
+        internal int SendRaw(byte[] message, int start, int length, IPEndPoint remoteEndPoint, OutboundTicket ticket = null)
         {
             if (!IsRunning)
                 return 0;
+
+            Func<byte[], int, int, bool> sendOverride = SendOverride;
+            if (sendOverride != null && sendOverride(message, start, length))
+                return length;
+
+            INetOutboundPath path = OutboundPath;
+            if (path != null && path.IsActive && path.TrySend(message, start, length, out INetOutboundRoute route, out long position))
+            {
+                if (ticket != null)
+                {
+                    ticket.Position = position;
+                    ticket.Route = route;
+                }
+                if (EnableStatistics)
+                {
+                    Statistics.IncrementPacketsSent();
+                    Statistics.AddBytesSent(length);
+                }
+                return length;
+            }
 
             NetPacket expandedPacket = null;
             if (_extraPacketLayer != null)
